@@ -9,6 +9,7 @@ design.md for the design this implements.
 """
 import base64
 import json
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -20,9 +21,9 @@ from fakes_common import (
     FakeFirestoreDb,
     auth_headers,
     fake_send_contract_transaction,
+    fake_transactional,
     install_auth,
 )
-
 
 # ---------------------------------------------------------------------------
 # Fake GCS primitives (separate from fakes_common: these model
@@ -661,12 +662,12 @@ def test_sweep_reconcile_no_db_is_noop():
 # ---------------------------------------------------------------------------
 
 
-from datetime import datetime, timedelta, timezone  # noqa: E402
+from datetime import UTC, datetime, timedelta
 
 
 def test_sweep_purge_deletes_reported_incidents_past_retention():
     db = FakeFirestoreDb()
-    old = datetime.now(timezone.utc) - timedelta(days=csam_screening.CSAM_RETENTION_DAYS + 1)
+    old = datetime.now(UTC) - timedelta(days=csam_screening.CSAM_RETENTION_DAYS + 1)
     db.collection("csamIncidents").seed("i1", {"status": "reported", "createdAt": old})
     storage = FakeCsamStorageClient()
     bucket = storage.bucket(csam_screening.CSAM_QUARANTINE_BUCKET)
@@ -684,7 +685,7 @@ def test_sweep_purge_never_touches_unreported_incidents_regardless_of_age():
     """Legal hold: an incident not yet reported to NCMEC must NEVER be
     purged, no matter how old -- 18 U.S.C. 2258A preservation duty."""
     db = FakeFirestoreDb()
-    very_old = datetime.now(timezone.utc) - timedelta(days=10_000)
+    very_old = datetime.now(UTC) - timedelta(days=10_000)
     db.collection("csamIncidents").seed("i1", {"status": "detected", "createdAt": very_old})
 
     purged = csam_screening.sweep_purge_expired_incidents(db, FakeCsamStorageClient())
@@ -695,7 +696,7 @@ def test_sweep_purge_never_touches_unreported_incidents_regardless_of_age():
 
 def test_sweep_purge_leaves_reported_but_recent_incidents_alone():
     db = FakeFirestoreDb()
-    recent = datetime.now(timezone.utc) - timedelta(days=1)
+    recent = datetime.now(UTC) - timedelta(days=1)
     db.collection("csamIncidents").seed("i1", {"status": "reported", "createdAt": recent})
 
     purged = csam_screening.sweep_purge_expired_incidents(db, FakeCsamStorageClient())
@@ -1095,6 +1096,12 @@ def test_stitch_pending_ticket_gets_token_id_attached_after_mint(monkeypatch):
     monkeypatch.setattr(csam_screening, "CSAM_SCREEN_PROVIDER", "webpurify")
     db = FakeFirestoreDb()
     monkeypatch.setattr(server, "firestore_db", db)
+    # /stitch's mint-action rate limit runs a `@fb_firestore.transactional`
+    # counter (same convention as the other claim/debit transactions) --
+    # swap in the fake wrapper so it runs against FakeFirestoreDb.
+    monkeypatch.setattr(
+        server, "fb_firestore", SimpleNamespace(transactional=fake_transactional)
+    )
     monkeypatch.setattr(server, "verify_firebase_token", lambda req: "u1")
 
     gcs_bucket = FakeCsamBucket()
@@ -1156,6 +1163,12 @@ def test_story_upload_pending_ticket_has_media_path_up_front(monkeypatch):
     monkeypatch.setattr(csam_screening, "CSAM_SCREEN_PROVIDER", "webpurify")
     db = FakeFirestoreDb()
     monkeypatch.setattr(server, "firestore_db", db)
+    # /story-upload's mint-action rate limit runs a
+    # `@fb_firestore.transactional` counter -- swap in the fake wrapper so
+    # it runs against FakeFirestoreDb instead of a real Firestore Transaction.
+    monkeypatch.setattr(
+        server, "fb_firestore", SimpleNamespace(transactional=fake_transactional)
+    )
     gcs_bucket = FakeCsamBucket()
     monkeypatch.setattr(server, "gcs_bucket", gcs_bucket)
     monkeypatch.setattr(
@@ -1401,18 +1414,45 @@ def test_mint_malformed_base64_is_clean_mint_error_not_raw_500(monkeypatch, csam
         raise AssertionError("must not reach the network on a decode failure")
 
     monkeypatch.setattr(csam_screening.requests, "get", _boom)
+    monkeypatch.setattr(server, "firestore_db", FakeFirestoreDb())
+    monkeypatch.setattr(
+        server, "fb_firestore", SimpleNamespace(transactional=fake_transactional)
+    )
+    install_auth(monkeypatch, server, "u1")
 
-    resp = server.app.test_client().post("/mint", json={
-        "image": "abc",
-        "walletAddress": "0x0000000000000000000000000000000000000001",
-        "mediaType": "photo",
-    })
+    resp = server.app.test_client().post(
+        "/mint",
+        json={"image": "abc", "userId": "u1", "mediaType": "photo"},
+        headers=auth_headers(),
+    )
 
     assert resp.status_code == 500
     body = resp.get_json()
     assert body is not None
     assert "error" in body
     assert "Error uploading item 0 to IPFS" in body["error"]
+
+
+def test_mint_walletaddress_only_is_401_anonymous_path_removed(monkeypatch):
+    """GAS_ABUSE_AUDIT-2026-11-25 finding #1: the legacy walletAddress-only
+    /mint path (no Firebase auth) has been removed. A body with no userId
+    must be rejected before anything is uploaded or minted."""
+    def _boom(*a, **kw):
+        raise AssertionError("must not run the mint pipeline for an anonymous request")
+
+    monkeypatch.setattr(server, "run_mint_pipeline", _boom)
+
+    resp = server.app.test_client().post(
+        "/mint",
+        json={
+            "image": "abc",
+            "walletAddress": "0x0000000000000000000000000000000000000001",
+            "mediaType": "photo",
+        },
+    )
+
+    assert resp.status_code == 401
+    assert "userId" in resp.get_json()["error"]
 
 
 # ---------------------------------------------------------------------------

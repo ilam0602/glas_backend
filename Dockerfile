@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY server.py .
 COPY csam_screening.py .
 COPY photodna_hash.py .
+COPY rate_limiting.py .
 COPY economy_v2.py .
 COPY payout_provider.py .
 COPY AuthenSnap.json .

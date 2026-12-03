@@ -1,15 +1,30 @@
 """Route-level tests for POST /burn (server.burn_nft)."""
-import server
+from types import SimpleNamespace
 
+import server
 from fakes_common import (
     FakeContract,
+    FakeFirestoreDb,
     auth_headers,
     fake_send_contract_transaction,
+    fake_transactional,
     install_auth,
 )
 
 USER_ID = "user-1"
 TOKEN_ID = 42
+
+
+def _install_firestore(monkeypatch):
+    """/burn's token_tx rate limit (10/day) is enforced via a
+    `@fb_firestore.transactional`-wrapped counter -- swap in fakes so it
+    never touches the real Firestore client `import server` creates."""
+    db = FakeFirestoreDb()
+    monkeypatch.setattr(server, "firestore_db", db)
+    monkeypatch.setattr(
+        server, "fb_firestore", SimpleNamespace(transactional=fake_transactional)
+    )
+    return db
 
 
 def _post(client, body, headers=None):
@@ -42,6 +57,7 @@ def test_mismatched_uid_is_403(monkeypatch):
 
 def test_happy_path_response_shape(monkeypatch):
     install_auth(monkeypatch, server, USER_ID)
+    _install_firestore(monkeypatch)
     monkeypatch.setattr(server, "contract", FakeContract())
     send_fn = fake_send_contract_transaction(
         receipt={"status": 1, "blockNumber": 123}, tx_hash="0xdeadbeef"
@@ -70,6 +86,7 @@ def test_happy_path_response_shape(monkeypatch):
 
 def test_contract_error_returns_500(monkeypatch):
     install_auth(monkeypatch, server, USER_ID)
+    _install_firestore(monkeypatch)
     monkeypatch.setattr(server, "contract", FakeContract())
 
     def _boom(fn_call, gas_limit):
@@ -84,6 +101,31 @@ def test_contract_error_returns_500(monkeypatch):
 
     assert resp.status_code == 500
     assert "Error burning token" in resp.get_json()["error"]
+
+
+def test_eleventh_burn_call_same_day_is_429(monkeypatch):
+    """RATE_LIMIT_TOKEN_TX_PER_DAY=10: an 11th /burn call the same UTC day
+    is rejected before it ever reaches the chain."""
+    import rate_limiting
+
+    install_auth(monkeypatch, server, USER_ID)
+    _install_firestore(monkeypatch)
+    monkeypatch.setattr(server, "contract", FakeContract())
+    send_fn = fake_send_contract_transaction()
+    monkeypatch.setattr(server, "send_contract_transaction", send_fn)
+    client = server.app.test_client()
+
+    for _ in range(rate_limiting.RATE_LIMIT_TOKEN_TX_PER_DAY):
+        resp = _post(
+            client, {"userId": USER_ID, "tokenId": TOKEN_ID}, headers=auth_headers()
+        )
+        assert resp.status_code == 200
+
+    resp = _post(
+        client, {"userId": USER_ID, "tokenId": TOKEN_ID}, headers=auth_headers()
+    )
+    assert resp.status_code == 429
+    assert len(send_fn.calls) == rate_limiting.RATE_LIMIT_TOKEN_TX_PER_DAY
 
 
 def test_non_integer_token_id_returns_500(monkeypatch):

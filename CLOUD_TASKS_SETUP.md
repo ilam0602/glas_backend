@@ -130,3 +130,20 @@ gcloud scheduler jobs create http mint-sweep \
 Locally there's no Cloud Tasks; set `MINT_WORKER_SECRET` and (the code supports)
 calling `/mint/process` directly with that secret header, or run the mint inline —
 see the server's `enqueue_mint_job` fallback.
+
+## H. Gas-abuse rate limits + pin `max-instances=1`
+
+See `docs/RATE_LIMITS.md` for the full list of per-uid daily/burst caps and
+the global on-chain circuit breaker (daily ETH budget, gas-price pause,
+low-balance halts) added per `GAS_ABUSE_AUDIT-2026-11-25.md`.
+
+One item from that doc belongs here because it's Cloud Run service config,
+not something the app code can enforce: **nonce safety
+(`get_nonce()`/`tx_lock`) is per-process, not distributed.** A second
+concurrent Cloud Run instance would independently think it owns the nonce
+sequence, triggering `get_nonce()`'s auto-cancel-pending-tx logic against
+each other (a gas-costing cancellation storm). Set **max-instances = 1** on
+the `glas-backend` Cloud Run service (console → service → Edit & deploy new
+revision → **Revision scaling**, or the `--max-instances` substitution in
+`cloudbuild.yaml`) and keep it versioned there rather than changed ad hoc in
+the console.

@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pytest:*)",
+      "Bash(venv/bin/pytest:*)",
+      "Bash(venv/bin/python -m pytest:*)",
+      "Bash(ruff check:*)",
+      "Bash(venv/bin/ruff check:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(ls:*)"
+    ]
+  }
+}

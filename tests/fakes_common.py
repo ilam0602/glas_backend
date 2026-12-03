@@ -108,6 +108,16 @@ class FakeDocRef:
         else:
             self.store[self.id] = resolved
 
+    def create(self, data):
+        """Mimics Firestore's `.create()`: raises AlreadyExists (the same
+        type server.py's idempotent job-creation flows catch) if a doc is
+        already there, otherwise behaves like `.set()`."""
+        if self.store.get(self.id) is not None:
+            from google.api_core.exceptions import AlreadyExists
+
+            raise AlreadyExists(f"Document already exists: {self.id}")
+        self.store[self.id] = dict(data)
+
     def update(self, data):
         current = self.store.get(self.id) or {}
         updated = dict(current)
@@ -294,10 +304,13 @@ class FakeTxHash:
 def fake_send_contract_transaction(receipt=None, tx_hash="0xfake"):
     """Returns a drop-in replacement for server.send_contract_transaction
     that never touches a real chain. The returned callable records every
-    (fn_call, gas_limit) pair it was invoked with on `.calls`."""
+    (fn_call, gas_limit, essential) triple it was invoked with on `.calls`
+    (`essential` defaults to False, matching the real function's default, so
+    existing callers/assertions that only ever passed two positional args
+    keep working unchanged)."""
 
-    def _send(fn_call, gas_limit):
-        _send.calls.append((fn_call, gas_limit))
+    def _send(fn_call, gas_limit, essential=False):
+        _send.calls.append((fn_call, gas_limit, essential))
         return FakeTxHash(tx_hash), (receipt if receipt is not None else {})
 
     _send.calls = []

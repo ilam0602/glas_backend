@@ -1,3 +1,6 @@
+from types import SimpleNamespace
+
+import fakes_common
 import server
 from server import app
 
@@ -44,7 +47,11 @@ class FakeJobRef:
 
     def get(self):
         created = self.created
-        return type("Snap", (), {"to_dict": lambda self: created})()
+        return type(
+            "Snap",
+            (),
+            {"to_dict": lambda self: created, "exists": created is not None},
+        )()
 
 
 class FakeCollection:
@@ -56,11 +63,23 @@ class FakeCollection:
 
 
 class FakeFirestoreDb:
+    """`mintJobs` always returns the one job_ref the test constructed (so
+    assertions on job_ref.created/.updates keep working); every OTHER
+    collection (notably `rateLimits`, used by the new mint-action rate
+    limiter) is delegated to a real fakes_common.FakeFirestoreDb so it
+    behaves like actual Firestore instead of colliding with the job doc."""
+
     def __init__(self, job_ref):
         self._job_ref = job_ref
+        self._other = fakes_common.FakeFirestoreDb()
 
     def collection(self, name):
-        return FakeCollection(self._job_ref)
+        if name == "mintJobs":
+            return FakeCollection(self._job_ref)
+        return self._other.collection(name)
+
+    def transaction(self):
+        return self._other.transaction()
 
 
 class FakeGcsClient:
@@ -72,6 +91,12 @@ def _setup(monkeypatch, blob):
     job_ref = FakeJobRef()
     monkeypatch.setattr(server, "verify_firebase_token", lambda req: "u1")
     monkeypatch.setattr(server, "firestore_db", FakeFirestoreDb(job_ref))
+    # The mint-action rate limiter's counter is enforced via a
+    # `@fb_firestore.transactional`-wrapped function, same convention as the
+    # other claim/debit transactions elsewhere in server.py.
+    monkeypatch.setattr(
+        server, "fb_firestore", SimpleNamespace(transactional=fakes_common.fake_transactional)
+    )
     monkeypatch.setattr(server, "gcs_bucket", FakeBucket(blob))
     monkeypatch.setattr(server, "gcs_client", FakeGcsClient())
     monkeypatch.setattr(server, "tasks_configured", lambda: True)
@@ -110,6 +135,44 @@ def test_gcs_video_oversize_blob_rejected(monkeypatch):
     assert r.status_code == 400
 
 
+def test_retry_with_existing_upload_id_is_free_of_rate_limit(monkeypatch):
+    """Code-review fix: an idempotent retry (same uploadId, job already
+    exists) must short-circuit BEFORE the mint counter — otherwise retries of
+    a lost ack burn daily/burst quota and 429 the user's next real post. We
+    pin it by setting the daily cap to 0: any request that consults the
+    counter would 429, so a 200 proves the retry never touched it."""
+    blob = FakeBlob(exists=True, size=10_000_000)
+    job_ref = _setup(monkeypatch, blob)
+    job_ref.created = {"status": "done", "tokenId": 42}
+
+    import rate_limiting
+
+    monkeypatch.setattr(rate_limiting, "RATE_LIMIT_MINTS_PER_DAY", 0)
+
+    r = app.test_client().post("/mint/async", json={
+        "source": "gcs", "mediaType": "video", "userId": "u1", "uploadId": "job1"})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["jobId"] == "job1"
+    assert body["status"] == "done"
+    assert body["token_id"] == 42
+
+
+def test_fresh_upload_id_still_hits_rate_limit(monkeypatch):
+    """Counterpart to the retry test: a FRESH uploadId (no existing job) must
+    still consult the mint counter."""
+    blob = FakeBlob(exists=True, size=10_000_000)
+    _setup(monkeypatch, blob)
+
+    import rate_limiting
+
+    monkeypatch.setattr(rate_limiting, "RATE_LIMIT_MINTS_PER_DAY", 0)
+
+    r = app.test_client().post("/mint/async", json={
+        "source": "gcs", "mediaType": "video", "userId": "u1", "uploadId": "fresh-job"})
+    assert r.status_code == 429
+
+
 # --- Inline-fallback (tasks not configured) gcs handling ---------------------
 
 
@@ -119,6 +182,9 @@ def _setup_inline_fallback(monkeypatch, blob, gcs_bucket_present=True):
     job_ref = FakeJobRef()
     monkeypatch.setattr(server, "verify_firebase_token", lambda req: "u1")
     monkeypatch.setattr(server, "firestore_db", FakeFirestoreDb(job_ref))
+    monkeypatch.setattr(
+        server, "fb_firestore", SimpleNamespace(transactional=fakes_common.fake_transactional)
+    )
     monkeypatch.setattr(
         server, "gcs_bucket", FakeBucket(blob) if gcs_bucket_present else None
     )
