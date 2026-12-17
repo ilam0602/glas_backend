@@ -12,6 +12,7 @@ every such check reads the relevant getter first and skips proactively.
 """
 
 import logging
+import os
 from typing import Any
 
 from web3 import Web3
@@ -38,8 +39,19 @@ GAS_ESTIMATE_BUFFER = 1.2
 # Tip paid on every migration transaction. Deliberately simple/fixed (this
 # is a one-off, operator-supervised admin script, not a high-throughput
 # user-facing path) -- unlike server.py's panic-urgent mint pricing, there
-# is no reason to race the network here.
-PRIORITY_FEE_GWEI = 2
+# is no reason to race the network here. Env-overridable: on a quiet Sepolia
+# even 0.1 gwei gets included within a block or two, and across ~45M gas of
+# remaining batches the difference is real money on the signer balance.
+PRIORITY_FEE_GWEI = float(os.getenv("MIGRATION_PRIORITY_FEE_GWEI", "2"))
+
+# Base-fee circuit breaker: refuse to SEND while the network base fee is
+# above this, instead of silently paying through a spike. Lesson from the
+# 2026-12-03 run: the plan was estimated at a ~0.0004 gwei base fee, then
+# Sepolia spiked to ~6.5 gwei mid-run and 8 batches burned ~0.86 ETH before
+# the balance ran out. The migration is never urgent -- waiting out a spike
+# is always the right call. Raise MIGRATION_MAX_BASE_FEE_GWEI explicitly to
+# override.
+MAX_BASE_FEE_GWEI = float(os.getenv("MIGRATION_MAX_BASE_FEE_GWEI", "1"))
 
 
 class MigrationSafetyError(Exception):
@@ -90,6 +102,15 @@ class TransactionSender:
             self._account.address, "pending"
         )
         base_fee = self._w3.eth.get_block("latest")["baseFeePerGas"]
+        max_base_fee = self._w3.to_wei(MAX_BASE_FEE_GWEI, "gwei")
+        if base_fee > max_base_fee:
+            raise MigrationSafetyError(
+                f"Network base fee {base_fee / 1e9:.3f} gwei is above the "
+                f"migration ceiling {MAX_BASE_FEE_GWEI} gwei -- refusing to "
+                "send into a fee spike. The run is checkpointed; re-run once "
+                "the base fee settles, or raise MIGRATION_MAX_BASE_FEE_GWEI "
+                "to accept the cost."
+            )
         priority_fee = self._w3.to_wei(PRIORITY_FEE_GWEI, "gwei")
         max_fee = base_fee * 2 + priority_fee
 
