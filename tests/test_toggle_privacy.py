@@ -1,11 +1,13 @@
 """Route-level tests for POST /toggle-privacy (server.toggle_privacy)."""
-import server
+from types import SimpleNamespace
 
+import server
 from fakes_common import (
     FakeContract,
     FakeFirestoreDb,
     auth_headers,
     fake_send_contract_transaction,
+    fake_transactional,
     install_auth,
 )
 
@@ -25,6 +27,13 @@ def _install_chain(monkeypatch, *, new_token_id=99):
     )
     monkeypatch.setattr(
         server, "pin_metadata_to_ipfs", lambda *args, **kwargs: "ipfs://new-metadata"
+    )
+    # /toggle-privacy's rate limit (2 calls/day + 1h cooldown) is enforced via
+    # a `@fb_firestore.transactional`-wrapped function, same as the existing
+    # claim/debit flows -- swap in the fake transactional wrapper so it runs
+    # against FakeFirestoreDb instead of requiring a real Firestore Transaction.
+    monkeypatch.setattr(
+        server, "fb_firestore", SimpleNamespace(transactional=fake_transactional)
     )
     return send_fn
 
@@ -170,3 +179,68 @@ def test_skips_posts_with_zero_token_id(monkeypatch):
 
     assert resp.status_code == 200
     assert resp.get_json()["results"] == []
+
+
+# ---------------------------------------------------------------------------
+# Gas-abuse rate limiting (GAS_ABUSE_AUDIT-2026-11-25 fix #4)
+# ---------------------------------------------------------------------------
+
+
+def test_too_many_posts_in_one_call_is_429_without_touching_chain(monkeypatch):
+    """More posts than RATE_LIMIT_TOGGLE_MAX_POSTS in one call is rejected
+    outright (not silently truncated) and never reaches burn/mint."""
+    import rate_limiting
+
+    monkeypatch.setattr(rate_limiting, "RATE_LIMIT_TOGGLE_MAX_POSTS", 2)
+    install_auth(monkeypatch, server, USER_ID)
+    db = FakeFirestoreDb()
+    for i in range(3):
+        db.collection("posts").seed(
+            str(i), {"userId": USER_ID, "tokenId": i + 1, "isPrivate": False, "ipfsUrl": "ipfs://x"}
+        )
+    monkeypatch.setattr(server, "firestore_db", db)
+    send_fn = _install_chain(monkeypatch)
+
+    resp = _post(client=server.app.test_client(), body={"userId": USER_ID, "isPrivate": True}, headers=auth_headers())
+
+    assert resp.status_code == 429
+    assert "more than 2 posts" in resp.get_json()["error"]
+    assert len(send_fn.calls) == 0
+
+
+def test_third_toggle_call_same_day_is_429(monkeypatch):
+    """RATE_LIMIT_TOGGLE_PER_DAY=2: a 3rd call the same UTC day is rejected.
+    Cooldown is zeroed out so only the daily cap is under test."""
+    import rate_limiting
+
+    monkeypatch.setattr(rate_limiting, "RATE_LIMIT_TOGGLE_COOLDOWN_SECONDS", 0)
+    install_auth(monkeypatch, server, USER_ID)
+    db = FakeFirestoreDb()
+    monkeypatch.setattr(server, "firestore_db", db)
+    _install_chain(monkeypatch)
+    client = server.app.test_client()
+
+    for _ in range(2):
+        resp = _post(client, {"userId": USER_ID, "isPrivate": True}, headers=auth_headers())
+        assert resp.status_code == 200
+
+    resp = _post(client, {"userId": USER_ID, "isPrivate": True}, headers=auth_headers())
+    assert resp.status_code == 429
+    assert "retryAfter" in resp.get_json()
+
+
+def test_toggle_within_cooldown_window_is_429(monkeypatch):
+    """RATE_LIMIT_TOGGLE_COOLDOWN_SECONDS (default 1h): a 2nd call right
+    after the 1st is rejected even though the daily cap (2) allows it."""
+    install_auth(monkeypatch, server, USER_ID)
+    db = FakeFirestoreDb()
+    monkeypatch.setattr(server, "firestore_db", db)
+    _install_chain(monkeypatch)
+    client = server.app.test_client()
+
+    resp = _post(client, {"userId": USER_ID, "isPrivate": True}, headers=auth_headers())
+    assert resp.status_code == 200
+
+    resp = _post(client, {"userId": USER_ID, "isPrivate": True}, headers=auth_headers())
+    assert resp.status_code == 429
+    assert "retryAfter" in resp.get_json()

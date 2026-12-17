@@ -22,14 +22,27 @@ pip install -r requirements.txt
 
 ## Testing
 
-pytest IS configured (28+ `test_*.py` files at repo root). Run it after ANY server.py change:
+pytest IS configured (28+ `test_*.py` files in `tests/`, plus `scripts/tests/`).
+Run it after ANY server.py change:
 
 ```bash
 source venv/bin/activate
-python -m pytest --ignore=test_mint_sweep.py --ignore=test_signed_url.py -q
+python -m pytest -q
 ```
 
-Tests monkeypatch `server.firestore_db` / `server.gcs_bucket` / contracts / `server.firebase_auth` (importing server.py creates live clients, so every test must replace them — see `test_report_post.py` and `fakes_common.py` for the conventions). Route-level coverage for the money/deletion paths lives in `test_withdraw_tokens.py`, `test_burn_nft.py`, `test_toggle_privacy.py`, `test_charge_view.py`, `test_collect_post.py`, `test_delete_account.py`.
+`testpaths` and the ignore list live in `pytest.ini` at the repo root, so the
+bare command above is the canonical one now — no need to pass `--ignore`
+flags by hand. `tests/test_mint_sweep.py` and `tests/test_signed_url.py` are
+still excluded there (`addopts = --ignore=...`) because they misbehave when
+collected; run them individually if you need to exercise that code
+(`python -m pytest tests/test_mint_sweep.py -q`).
+
+Tests monkeypatch `server.firestore_db` / `server.gcs_bucket` / contracts / `server.firebase_auth` (importing server.py creates live clients, so every test must replace them — see `tests/test_report_post.py` and `tests/fakes_common.py` for the conventions). Route-level coverage for the money/deletion paths lives in `tests/test_withdraw_tokens.py`, `tests/test_burn_nft.py`, `tests/test_toggle_privacy.py`, `tests/test_charge_view.py`, `tests/test_collect_post.py`, `tests/test_delete_account.py`.
+
+Test modules still import root modules directly (`import server`,
+`import fakes_common`, etc.) — `tests/conftest.py` inserts both the repo
+root and `tests/` onto `sys.path` so those bare imports keep resolving now
+that the test files live in their own directory.
 
 ## Architecture
 

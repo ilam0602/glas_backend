@@ -63,7 +63,7 @@ This is local-dev friction only — Linux/Cloud Run has no Gatekeeper.
    The SDK's sample images are in Microsoft's known-hash "Test" set, so this
    must report a match. (Keys + `PHOTODNA_SDK_DIR` are already set in `.env`.)
    The opt-in pytest also covers this:
-   `RUN_PHOTODNA_SDK_TESTS=1 python -m pytest test_csam_screening.py -k real_sdk`.
+   `RUN_PHOTODNA_SDK_TESTS=1 python -m pytest tests/test_csam_screening.py -k real_sdk`.
 
 2. **Cloud Run / Docker — BUILT, needs one-time cloud setup.** The pipeline
    is in place (all committed-to-be): the Dockerfile `COPY`s the trimmed

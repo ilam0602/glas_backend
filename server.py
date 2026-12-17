@@ -54,6 +54,7 @@ from payout_provider import (
     verify_crossmint_webhook,
 )
 import csam_screening
+import rate_limiting
 
 # Load environment variables from .env file
 load_dotenv()
@@ -269,6 +270,22 @@ def _require_uid(claimed_uid):
     return None
 
 
+def _rate_limit_response(e: rate_limiting.RateLimitExceeded):
+    """429 response for a per-uid rate_limiting.RateLimitExceeded. Includes
+    `retryAfter` (seconds) only when the limiter computed one."""
+    body = {"error": str(e)}
+    if e.retry_after is not None:
+        body["retryAfter"] = e.retry_after
+    return jsonify(body), 429
+
+
+def _circuit_breaker_response(e: rate_limiting.CircuitBreakerTripped):
+    """503 response for a tripped global circuit breaker. `str(e)` is
+    already a generic message (rate_limiting never surfaces the specific
+    threshold that tripped)."""
+    return jsonify({"error": str(e)}), 503
+
+
 if not (RPC_URL and PRIVATE_KEY and CONTRACT_ADDRESS):
     raise Exception("Missing one or more required environment variables.")
 
@@ -298,6 +315,13 @@ except Exception as e:
 
 # Instantiate contract (make sure the address is checksummed)
 contract = w3.eth.contract(address=Web3.to_checksum_address(CONTRACT_ADDRESS), abi=abi)
+
+# Provenance stamped onto every NEW post doc (posts/{tokenId}.contractAddress /
+# .chainId -- see the shared schema in MIGRATION_RUNBOOK.md). Read ONCE here at
+# startup, not per-request: the contract this process mints against, and the
+# chain it's deployed on, never change over the life of the process.
+POST_CONTRACT_ADDRESS = Web3.to_checksum_address(CONTRACT_ADDRESS)
+POST_CHAIN_ID = w3.eth.chain_id
 
 # Load the Token contract ABI
 token_contract = None
@@ -1619,6 +1643,12 @@ def get_gas_params():
     mints with -32003 "insufficient funds" on a well-funded wallet, and the
     30-gwei tip burned ~0.04 ETH per mint on a near-zero-base-fee Sepolia.
     base_fee * 5 still adapts automatically if the network spikes.
+
+    Returns (max_fee, max_priority_fee, base_fee). `base_fee` is returned
+    alongside the (possibly floor-clamped) `max_fee` because the gas-abuse
+    circuit breaker (rate_limiting.check_gas_price_pause) needs the real
+    expected price -- base_fee + tip -- not the capped ceiling, to decide
+    whether today's network conditions warrant pausing non-essential mints.
     """
     latest_block = w3.eth.get_block("latest")
     base_fee = latest_block["baseFeePerGas"]
@@ -1626,7 +1656,7 @@ def get_gas_params():
     max_fee = (base_fee * 5) + max_priority_fee
     min_max_fee = w3.to_wei(40, "gwei")
     max_fee = max(max_fee, min_max_fee)
-    return max_fee, max_priority_fee
+    return max_fee, max_priority_fee, base_fee
 
 
 def get_nonce():
@@ -1663,8 +1693,17 @@ def send_transaction(txn):
 # first tx mines would cancel the first tx.
 tx_lock = threading.Lock()
 
+# /sync-token-balance computes its mint amount from a read of the LIVE
+# on-chain balance, so the read->delta->mint sequence must be serialized
+# against itself: two concurrent syncs for the same user would otherwise both
+# read the same stale balance, both compute the same delta, and double-mint
+# it. tx_lock can't cover this (send_contract_transaction acquires it only
+# AFTER the balance was read). Coarse single lock is fine for a 5/day admin
+# route; always acquired BEFORE tx_lock, never the reverse (no deadlock).
+sync_balance_lock = threading.Lock()
 
-def send_contract_transaction(fn_call, gas_limit):
+
+def send_contract_transaction(fn_call, gas_limit, essential: bool = False):
     """
     Thread-safe get_nonce() + build_transaction + send_transaction for a bound
     contract function (e.g. contract.functions.mintToVirtual(hash, uri)).
@@ -1676,20 +1715,42 @@ def send_contract_transaction(fn_call, gas_limit):
     now needs ~1.5M gas vs the old 500k floor) the tx ran out of gas and reverted
     with status 0 and no logs -- which surfaced downstream as misleading errors
     like "No VirtualMint event found in receipt".
+
+    If the node's estimate_gas call itself fails, this now RAISES instead of
+    falling back to sending at the floor gas limit: an unestimatable call is
+    almost always a guaranteed on-chain revert, and the old fallback burned
+    real ETH sending it anyway (see GAS_ABUSE_AUDIT-2026-11-25 finding #7 --
+    10 historical out-of-gas reverts from stale floors).
+
+    Before anything else, this enforces the global gas-abuse circuit breaker
+    (rate_limiting.py): refuses to send (raising
+    rate_limiting.CircuitBreakerTripped) if today's recorded ETH spend has
+    hit the daily budget, if the signer's balance is critically low, or --
+    for non-essential calls only -- if the current gas price is above the
+    pause threshold. Pass `essential=True` only for user-facing post mints
+    (run_mint_pipeline) and account-deletion burns; every other caller
+    (story mints, stitch, remint, toggle, exports, sync) stays non-essential
+    and is the first thing paused under stress.
     """
     with tx_lock:
-        nonce = get_nonce()
-        max_fee, max_priority_fee = get_gas_params()
+        rate_limiting.check_global_budget(firestore_db)
+        rate_limiting.check_balance_thresholds(
+            lambda: w3.eth.get_balance(account.address), essential
+        )
 
-        # Estimate real gas and add a 30% buffer; fall back to the floor if the
-        # node can't estimate (the subsequent send will surface the real error).
+        nonce = get_nonce()
+        max_fee, max_priority_fee, base_fee = get_gas_params()
+        rate_limiting.check_gas_price_pause(base_fee + max_priority_fee, essential)
+
+        # Estimate real gas and add a 30% buffer. A failed estimate is no
+        # longer sent at the floor gas limit -- see docstring above.
         try:
             estimated = fn_call.estimate_gas({"from": account.address})
-            gas = max(int(estimated * 1.3), gas_limit)
-            print(f"  estimated gas: {estimated} -> using {gas} (floor {gas_limit})")
         except Exception as e:
-            gas = gas_limit
-            print(f"  gas estimate failed ({e}); falling back to floor {gas_limit}")
+            print(f"  gas estimate failed, refusing to send: {e}")
+            raise Exception(f"Refusing to send: gas estimation failed ({e})")
+        gas = max(int(estimated * 1.3), gas_limit)
+        print(f"  estimated gas: {estimated} -> using {gas} (floor {gas_limit})")
 
         print(f"Building transaction with nonce: {nonce}")
         print(f"  max_fee: {w3.from_wei(max_fee, 'gwei'):.2f} gwei")
@@ -1703,7 +1764,11 @@ def send_contract_transaction(fn_call, gas_limit):
                 "nonce": nonce,
             }
         )
-        return send_transaction(txn)
+        tx_hash, receipt = send_transaction(txn)
+        rate_limiting.record_gas_spend(
+            firestore_db, receipt.get("gasUsed"), receipt.get("effectiveGasPrice")
+        )
+        return tx_hash, receipt
 
 
 @app.route("/tokens/<wallet_address>", methods=["GET"])
@@ -1968,11 +2033,19 @@ def run_mint_pipeline(items_in, user_id, wallet_address, is_private, is_carousel
         raise MintError(f"Error building transaction: {e}")
 
     try:
-        tx_hash, receipt = send_contract_transaction(mint_fn, 500000)
+        # Essential: this is the user-facing post-mint path (shared by /mint,
+        # /mint/async, and the /mint/process worker) -- see
+        # send_contract_transaction's docstring for what `essential` gates.
+        tx_hash, receipt = send_contract_transaction(mint_fn, 500000, essential=True)
         if user_id:
             token_id = extract_virtual_mint_token_id(receipt, contract)
         else:
             token_id = extract_token_id_from_receipt(receipt, contract)
+    except rate_limiting.CircuitBreakerTripped:
+        # Let the circuit breaker's own exception type propagate so callers
+        # (the /mint, /mint/async, /mint/process routes) can translate it to
+        # a 503 instead of the generic 500 MintError below reports.
+        raise
     except Exception as e:
         print(f"Error details: {e}")
         raise MintError(str(e), tx_hash=tx_hash.hex() if "tx_hash" in locals() else None)
@@ -2140,6 +2213,12 @@ def save_post_server(
         # flow from pre-migration posts, which get custodyEra="legacy" via
         # migrate_noncustodial.py's backfill.
         "custodyEra": "noncustodial",
+        # Provenance: the contract/chain this token currently lives on. NEW
+        # posts never set legacy/legacyContract/legacyChainId -- those are
+        # written only by the V1->V2 migration script (migration_lib) for
+        # posts it actually migrates.
+        "contractAddress": POST_CONTRACT_ADDRESS,
+        "chainId": POST_CHAIN_ID,
     }
     if response_data.get("hqMediaUrl"):
         post["hqMediaUrl"] = response_data["hqMediaUrl"]
@@ -2321,7 +2400,13 @@ def mint_nft():
       { media: [{ image: <base64>, mediaType: 'photo'|'video' }, ...],
         userId, isPrivate }
 
-    Also supports legacy format with walletAddress for backward compatibility.
+    Requires a verified Firebase ID token for `userId` (see _require_uid-style
+    check below). The legacy anonymous `walletAddress`-only mint path has
+    been REMOVED (GAS_ABUSE_AUDIT-2026-11-25 finding #1: it was the only
+    unauthenticated gas-spending endpoint in the system, and no client has
+    called it -- glass_mobile only ever posts userId-authenticated bodies to
+    /mint/async). A `walletAddress`-only body (no `userId`) now gets a 401.
+
     Every item is compressed (720p IPFS / 1080p GCS HQ), pinned, and moderated;
     the post is flagged if ANY item flags. Response keeps the legacy fields
     (populated from item 0) and adds media_items / mediaCount.
@@ -2331,7 +2416,6 @@ def mint_nft():
         return jsonify({"error": "Missing image or media in request body"}), 400
 
     user_id = data.get("userId")
-    wallet_address = data.get("walletAddress")
     is_private = data.get("isPrivate", False)
 
     # Normalize both request shapes into an ordered list of {image, mediaType}.
@@ -2340,24 +2424,35 @@ def mint_nft():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    if not user_id and not wallet_address:
+    if not user_id:
         return (
-            jsonify({"error": "Missing userId or walletAddress in request body"}),
-            400,
+            jsonify(
+                {
+                    "error": (
+                        "Minting requires an authenticated userId. The "
+                        "anonymous walletAddress-only mint path has been "
+                        "removed."
+                    )
+                }
+            ),
+            401,
         )
 
-    # Only the virtual-wallet (userId) path has a real Firebase account to
-    # verify against — the legacy walletAddress-only path predates Firebase
-    # auth entirely and is intentionally left ungated.
-    if user_id:
-        uid = verify_firebase_token(request)
-        if not uid or uid != user_id:
-            return jsonify({"error": "Missing or invalid authorization token"}), 401
+    uid = verify_firebase_token(request)
+    if not uid or uid != user_id:
+        return jsonify({"error": "Missing or invalid authorization token"}), 401
+
+    try:
+        rate_limiting.check_mint_limit(firestore_db, fb_firestore, user_id)
+    except rate_limiting.RateLimitExceeded as e:
+        return _rate_limit_response(e)
 
     try:
         response_data = run_mint_pipeline(
-            items_in, user_id, wallet_address, is_private, is_carousel
+            items_in, user_id, None, is_private, is_carousel
         )
+    except rate_limiting.CircuitBreakerTripped as e:
+        return _circuit_breaker_response(e)
     except MintError as e:
         if e.tx_hash:
             return (
@@ -2452,6 +2547,25 @@ def mint_async():
             out["token_id"] = d["tokenId"]
         return out
 
+    # Idempotent retries must be FREE: short-circuit to the existing job
+    # BEFORE the mint counter below, or a client retrying a lost ack (the
+    # documented, normal flow) would burn daily/burst quota for a post that
+    # already exists and then get 429'd on its next REAL post. The
+    # create()/AlreadyExists catches below remain the race-safe backstop for
+    # two concurrent first requests (that rare race costs one counter slot,
+    # which is acceptable).
+    if data.get("uploadId") and job_ref.get().exists:
+        return jsonify(_existing_job_response()), 200
+
+    # Combined mint-action counter (shared with /mint, /story-upload,
+    # /stitch, /remint-post): checked once here regardless of which branch
+    # below actually mints, since BOTH the inline-fallback and queued paths
+    # originate from this one client request.
+    try:
+        rate_limiting.check_mint_limit(firestore_db, fb_firestore, user_id)
+    except rate_limiting.RateLimitExceeded as e:
+        return _rate_limit_response(e)
+
     # Fallback: no queue configured (or no storage) → run inline so posting
     # still works; it just won't survive the app closing mid-mint.
     if not tasks_configured() or not gcs_bucket:
@@ -2484,6 +2598,10 @@ def mint_async():
             response_data = run_mint_pipeline(
                 items_in, user_id, None, is_private, is_carousel
             )
+        except rate_limiting.CircuitBreakerTripped as e:
+            job_ref.update({"status": "failed", "error": str(e)})
+            _cleanup_mint_upload(upload_id)
+            return _circuit_breaker_response(e)
         except MintError as e:
             job_ref.update({"status": "failed", "error": str(e)})
             _cleanup_mint_upload(upload_id)
@@ -3944,6 +4062,15 @@ def _story_upload_from_gcs(data):
     if not gcs_bucket:
         return jsonify({"error": "Storage not configured"}), 500
 
+    # Combined mint-action counter (every story is minted -- see
+    # mint_story_nft_background below): checked before the download/screen/
+    # mint work, not inside the background thread, so the client gets an
+    # immediate 429 instead of a silently-dropped mint.
+    try:
+        rate_limiting.check_mint_limit(firestore_db, fb_firestore, user_id)
+    except rate_limiting.RateLimitExceeded as e:
+        return _rate_limit_response(e)
+
     blob = gcs_bucket.blob(story_object_path(user_id, story_id))
     if not blob.exists():
         return jsonify({"error": "Uploaded story not found"}), 400
@@ -4022,6 +4149,15 @@ def story_upload():
     err = _require_uid(user_id)
     if err:
         return err
+
+    # Combined mint-action counter (every story is minted -- see
+    # mint_story_nft_background below): checked before decode/compress/
+    # screen, not inside the background thread, so the client gets an
+    # immediate 429 instead of a silently-dropped mint.
+    try:
+        rate_limiting.check_mint_limit(firestore_db, fb_firestore, user_id)
+    except rate_limiting.RateLimitExceeded as e:
+        return _rate_limit_response(e)
 
     raw_bytes = base64.b64decode(base64_media)
     story_id = str(uuid.uuid4())
@@ -4689,6 +4825,11 @@ def export_token():
         return jsonify({"error": "Invalid toAddress format"}), 400
 
     try:
+        rate_limiting.check_token_tx_limit(firestore_db, fb_firestore, user_id, "export")
+    except rate_limiting.RateLimitExceeded as e:
+        return _rate_limit_response(e)
+
+    try:
         user_id_hash = compute_user_id_hash(user_id)
 
         export_fn = contract.functions.exportToken(user_id_hash, token_id, recipient)
@@ -4703,6 +4844,8 @@ def export_token():
                 "receipt": make_json_serializable(receipt),
             }
         )
+    except rate_limiting.CircuitBreakerTripped as e:
+        return _circuit_breaker_response(e)
     except Exception as e:
         print(f"Export error: {e}")
         return jsonify({"error": f"Error exporting token: {e}"}), 500
@@ -4733,6 +4876,13 @@ def transfer_post():
         return err
 
     try:
+        rate_limiting.check_token_tx_limit(
+            firestore_db, fb_firestore, from_user_id, "transfer_post"
+        )
+    except rate_limiting.RateLimitExceeded as e:
+        return _rate_limit_response(e)
+
+    try:
         from_hash = compute_user_id_hash(from_user_id)
         to_hash = compute_user_id_hash(to_user_id)
 
@@ -4754,6 +4904,8 @@ def transfer_post():
                 "receipt": make_json_serializable(receipt),
             }
         )
+    except rate_limiting.CircuitBreakerTripped as e:
+        return _circuit_breaker_response(e)
     except Exception as e:
         print(f"Transfer error: {e}")
         return jsonify({"error": f"Error transferring post: {e}"}), 500
@@ -4777,6 +4929,11 @@ def import_token():
     token_id = int(data["tokenId"])
 
     try:
+        rate_limiting.check_token_tx_limit(firestore_db, fb_firestore, user_id, "import")
+    except rate_limiting.RateLimitExceeded as e:
+        return _rate_limit_response(e)
+
+    try:
         user_id_hash = compute_user_id_hash(user_id)
 
         import_fn = contract.functions.importToken(user_id_hash, token_id)
@@ -4791,6 +4948,8 @@ def import_token():
                 "receipt": make_json_serializable(receipt),
             }
         )
+    except rate_limiting.CircuitBreakerTripped as e:
+        return _circuit_breaker_response(e)
     except Exception as e:
         print(f"Import error: {e}")
         return jsonify({"error": f"Error importing token: {e}"}), 500
@@ -5263,38 +5422,89 @@ def get_token_balance(user_id):
 @app.route("/sync-token-balance", methods=["POST"])
 def sync_token_balance():
     """
-    POST endpoint to sync accumulated Firestore token balance to blockchain.
-    Called automatically when a user's off-chain balance exceeds on-chain by 1000+.
-    Body: { userId, additionalAmount }
+    POST endpoint to sync a user's Firestore-ledger EARNED token balance to
+    the blockchain.
+
+    GAS_ABUSE_AUDIT-2026-11-25 finding #2: this used to mint an arbitrary
+    CLIENT-SUPPLIED `additionalAmount` on-chain, unvalidated against any
+    ledger, with no caller in any client (glass_mobile/moderation_client)
+    ever actually calling it. The server now recomputes the mintable delta
+    itself -- `tokenBalances.earnedBalance` (the only on-chain-eligible
+    bucket; Purchased tokens are intentionally off-chain-only, same
+    two-bucket model /withdraw-tokens enforces) minus the LIVE on-chain
+    virtual balance -- and mints only that verified, non-negative delta. Any
+    `additionalAmount` in the body is accepted for backward compatibility
+    but IGNORED.
+    Body: { userId }
     """
     if not token_contract:
         return jsonify({"error": "Token contract not configured"}), 500
 
-    data = request.get_json()
-    if not data or "userId" not in data or "additionalAmount" not in data:
-        return jsonify({"error": "Missing userId or additionalAmount"}), 400
+    data = request.get_json(silent=True) or {}
+    if "userId" not in data:
+        return jsonify({"error": "Missing userId"}), 400
 
     user_id = data["userId"]
     err = _require_uid(user_id)
     if err:
         return err
-    additional_amount = float(data["additionalAmount"])
+
+    try:
+        rate_limiting.check_sync_balance_limit(firestore_db, fb_firestore, user_id)
+    except rate_limiting.RateLimitExceeded as e:
+        return _rate_limit_response(e)
+
+    if not firestore_db:
+        return jsonify({"error": "Firebase not configured on server"}), 500
 
     try:
         user_id_hash = compute_user_id_hash(user_id)
-        amount_wei = w3.to_wei(additional_amount, "ether")
 
-        mint_fn = token_contract.functions.mintToVirtual(user_id_hash, amount_wei)
-        tx_hash, receipt = send_contract_transaction(mint_fn, 200000)
+        # Serialize read->delta->mint (see sync_balance_lock comment): the
+        # minted amount is derived from the on-chain balance read below, so a
+        # concurrent sync must not read until this one's mint has landed.
+        with sync_balance_lock:
+            balance_doc = (
+                firestore_db.collection("tokenBalances").document(user_id).get()
+            )
+            _purchased, earned = read_balances(
+                balance_doc.to_dict() if balance_doc.exists else {}
+            )
+
+            on_chain_balance_wei = token_contract.functions.getVirtualBalance(
+                user_id_hash
+            ).call()
+            on_chain_balance = float(w3.from_wei(on_chain_balance_wei, "ether"))
+
+            delta = earned - on_chain_balance
+            if delta <= 0:
+                return jsonify(
+                    {
+                        "success": True,
+                        "userId": user_id,
+                        "syncedAmount": 0,
+                        "message": "On-chain balance already up to date.",
+                    }
+                )
+
+            amount_wei = w3.to_wei(delta, "ether")
+            mint_fn = token_contract.functions.mintToVirtual(user_id_hash, amount_wei)
+            tx_hash, _receipt = send_contract_transaction(mint_fn, 200000)
+
+            firestore_db.collection("tokenBalances").document(user_id).set(
+                {"lastOnChainBalance": earned}, merge=True
+            )
 
         return jsonify(
             {
                 "success": True,
                 "userId": user_id,
-                "additionalAmount": additional_amount,
+                "syncedAmount": delta,
                 "transaction_hash": tx_hash.hex(),
             }
         )
+    except rate_limiting.CircuitBreakerTripped as e:
+        return _circuit_breaker_response(e)
     except Exception as e:
         print(f"Sync token balance error: {e}")
         return jsonify({"error": f"Error syncing token balance: {e}"}), 500
@@ -5448,6 +5658,11 @@ def withdraw_tokens():
             return jsonify({"error": "Invalid toAddress format"}), 400
 
     try:
+        rate_limiting.check_withdraw_limit(firestore_db, fb_firestore, user_id)
+    except rate_limiting.RateLimitExceeded as e:
+        return _rate_limit_response(e)
+
+    try:
         user_id_hash = compute_user_id_hash(user_id)
 
         # 1. Calculate USD value: stable_amount / 1000
@@ -5578,6 +5793,8 @@ def withdraw_tokens():
             response["exportTransactionHash"] = export_tx_hash
 
         return jsonify(response)
+    except rate_limiting.CircuitBreakerTripped as e:
+        return _circuit_breaker_response(e)
     except Exception as e:
         print(f"Withdraw tokens error: {e}")
         return jsonify({"error": f"Error withdrawing tokens: {e}"}), 500
@@ -5625,6 +5842,11 @@ def burn_nft():
     token_id = int(data["tokenId"])
 
     try:
+        rate_limiting.check_token_tx_limit(firestore_db, fb_firestore, user_id, "burn")
+    except rate_limiting.RateLimitExceeded as e:
+        return _rate_limit_response(e)
+
+    try:
         user_id_hash = compute_user_id_hash(user_id)
 
         burn_fn = contract.functions.burnVirtual(user_id_hash, token_id)
@@ -5638,6 +5860,8 @@ def burn_nft():
                 "receipt": make_json_serializable(receipt),
             }
         )
+    except rate_limiting.CircuitBreakerTripped as e:
+        return _circuit_breaker_response(e)
     except Exception as e:
         print(f"Burn error: {e}")
         return jsonify({"error": f"Error burning token: {e}"}), 500
@@ -5649,6 +5873,10 @@ def remint_post():
     POST endpoint to remint a post with a new privacy setting.
     Reuses the existing IPFS image URL (no re-upload needed).
     Body: { userId, tokenId, isPrivate, ipfsUrl, hqMediaUrl }
+
+    Requires the post to exist and be owned by the caller
+    (GAS_ABUSE_AUDIT-2026-11-25 finding #5: this route used to mint a new
+    token for ANY tokenId with no existence/ownership check at all).
     """
     data = request.get_json()
     if not data or "userId" not in data or "tokenId" not in data:
@@ -5667,6 +5895,20 @@ def remint_post():
     # not on public IPFS and the new metadata uses a placeholder), so allow empty ipfs.
     if not is_private and not ipfs_url:
         return jsonify({"error": "Missing ipfsUrl"}), 400
+
+    if not firestore_db:
+        return jsonify({"error": "Firebase not configured on server"}), 500
+
+    post_doc = firestore_db.collection("posts").document(str(token_id)).get()
+    if not post_doc.exists:
+        return jsonify({"error": "Post not found"}), 404
+    if post_doc.to_dict().get("userId") != user_id:
+        return jsonify({"error": "Forbidden: you do not own this post"}), 403
+
+    try:
+        rate_limiting.check_mint_limit(firestore_db, fb_firestore, user_id)
+    except rate_limiting.RateLimitExceeded as e:
+        return _rate_limit_response(e)
 
     try:
         # Create new ERC-721 metadata JSON and pin to IPFS. When switching to PRIVATE,
@@ -5706,6 +5948,8 @@ def remint_post():
                 "transaction_hash": tx_hash.hex(),
             }
         )
+    except rate_limiting.CircuitBreakerTripped as e:
+        return _circuit_breaker_response(e)
     except Exception as e:
         print(f"Remint error: {e}")
         return jsonify({"error": f"Error reminting post: {e}"}), 500
@@ -5733,9 +5977,28 @@ def toggle_privacy():
         return err
 
     try:
-        # Read all user's posts from Firestore
+        # Read all user's posts from Firestore. Materialized to a list (not
+        # streamed lazily) so the per-call post-count cap below can be
+        # enforced BEFORE any burn/mint work starts.
         posts_ref = firestore_db.collection("posts")
-        user_posts = posts_ref.where("userId", "==", user_id).stream()
+        user_posts = list(posts_ref.where("userId", "==", user_id).stream())
+
+        # Cap posts processed per call (GAS_ABUSE_AUDIT-2026-11-25 finding
+        # #4: toggle-privacy was an unbounded 2-txs-per-post amplifier).
+        # Rejecting outright (not silently truncating) so the client knows
+        # to retry rather than believing every post was toggled.
+        try:
+            rate_limiting.enforce_toggle_max_posts(len(user_posts))
+        except rate_limiting.RateLimitExceeded as e:
+            return _rate_limit_response(e)
+
+        # Daily-call + 1h-cooldown cap. Checked (and recorded) only once the
+        # post-count is known to be processable, so a call rejected above for
+        # having too many posts doesn't also burn one of the 2 daily slots.
+        try:
+            rate_limiting.check_toggle_rate_limit(firestore_db, fb_firestore, user_id)
+        except rate_limiting.RateLimitExceeded as e:
+            return _rate_limit_response(e)
 
         results = []
         for post_doc in user_posts:
@@ -5844,6 +6107,8 @@ def toggle_privacy():
                 "results": results,
             }
         )
+    except rate_limiting.CircuitBreakerTripped as e:
+        return _circuit_breaker_response(e)
     except Exception as e:
         print(f"Toggle privacy error: {e}")
         return jsonify({"error": f"Error toggling privacy: {e}"}), 500
@@ -5902,8 +6167,11 @@ def delete_account():
     for token_id in token_ids:
         hq_token_ids.add(token_id)
         try:
+            # Essential: account-deletion burns are the other user-facing,
+            # essential on-chain path (alongside run_mint_pipeline) -- see
+            # send_contract_transaction's docstring.
             burn_fn = contract.functions.burnVirtual(user_id_hash, token_id)
-            send_contract_transaction(burn_fn, 200000)
+            send_contract_transaction(burn_fn, 200000, essential=True)
         except Exception as e:
             errors.append(f"burnVirtual {token_id}: {e}")
 
@@ -6212,6 +6480,15 @@ def stitch_videos():
     if not gcs_bucket:
         return jsonify({"error": "Storage not configured"}), 500
 
+    # Combined mint-action counter -- only when this call will actually mint
+    # (mint=false just returns the stitched file, no on-chain cost), and
+    # before the ffmpeg download/encode work below.
+    if should_mint:
+        try:
+            rate_limiting.check_mint_limit(firestore_db, fb_firestore, user_id)
+        except rate_limiting.RateLimitExceeded as e:
+            return _rate_limit_response(e)
+
     tmp_dir = tempfile.mkdtemp()
     try:
         # Download clips from GCS (uploaded by the client via /mint/upload-url
@@ -6388,6 +6665,8 @@ def stitch_videos():
 
     except subprocess.TimeoutExpired:
         return jsonify({"error": "FFmpeg processing timed out"}), 500
+    except rate_limiting.CircuitBreakerTripped as e:
+        return _circuit_breaker_response(e)
     except Exception as e:
         print(f"Stitch error: {e}")
         return jsonify({"error": f"Error stitching videos: {e}"}), 500

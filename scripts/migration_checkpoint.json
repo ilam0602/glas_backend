@@ -1,0 +1,106 @@
+{
+  "batches": {
+    "glas": {},
+    "nft": {
+      "06407c89664221c423679d8db3ebe2c79804c45c49385a930326ec49c4613fa7": {
+        "posts_skipped": 9,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "8dc1997dde79921c786eeaeae51ebd386cadf3948363a8c550660090d94fc7c8"
+      },
+      "0bfbc2db568e152d7b3329e6d0d0550c99d01589fee17f2918981ef87d82fd2c": {
+        "posts_skipped": 0,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "de8199d0c8a4b6cac28ca0870b9c7486d3424c3bbd71ef4e2852b3246a14597a"
+      },
+      "213dbcaf78c99793070efe133ca4a2ffae4801591638c2b2bed204d2b3bef47d": {
+        "posts_skipped": 4,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "f5e6f485752c91895c154afd1cb99bd4ec0dbef71874834a4d4df4720de09486"
+      },
+      "21d7290c67ab344e0cc4b1c1cc8d692a4cd5e0767e1665e2a76a27b6635407a9": {
+        "posts_skipped": 40,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "fe2185962f161f57a0da47e12f3587f6b6af39c28e08b8e9c26725f1dbd1265b"
+      },
+      "3351a4dc8f771f05de126f65f3e44fc615e563320fc2ef4979bfda898df87323": {
+        "posts_skipped": 5,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "8f6e246d72eeda596ddb444c77581dc180a7d75e7953cc34dd09bc28e6d0ee75"
+      },
+      "45eb3f0586d43deca1e6f4d5aa1e4ad2c231a5a5499d9123d8ed9f972a82ffff": {
+        "posts_skipped": 9,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "18bdf061e3fa981dbdbdb5509f7e455ba8effa67b4d064aa5f4887336598bc0e"
+      },
+      "4c7e8272301faae35efd6318ddaa4828027f1992b1653bea36565ae0c6e311a9": {
+        "posts_skipped": 13,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "b714df579b61c62136d0a1442dc8abd18f4ae9272a2cbc2c76ea013241a5ee9d"
+      },
+      "654a328f0967a59f8fc21a87ae56ee122070bfc85a4afa57e20b71b4f5e854ba": {
+        "posts_skipped": 9,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "d2bf4b48b52adf8059b3d344275c355c1de2bc584710c7a4668a39fc3e259806"
+      },
+      "cfaf25b0496973e4d9a460b788403e1dcd39757b7faa4ab72f220a4f9e060332": {
+        "posts_skipped": 2,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "38cb2573b623a709adb29b5a7d6cb950068570f22ac50694a3da96ebedd63232"
+      },
+      "d3e11cfcb3e39a909126d1237cf498dbb95f79dcd94b23f9f9a50e1cc3090c68": {
+        "posts_skipped": 9,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "bc7667c7c3f85cd85df3cd626cc2efe5d4cc97fe7db9badd947ff09bbee4dd42"
+      },
+      "dc8774217a2dbdc012c3650502fd4cb3335257ae603607aedd09095056cc41fa": {
+        "posts_skipped": 40,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "ed3d6f541a54351163ec2cff4c653da9a2c3fa2a3b81546ab592f32016a4de65"
+      },
+      "e82041bad028c4b03331e36780e57eabf855e8d856a8ae756f48fecd8849c3a2": {
+        "posts_skipped": 5,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "0a1c67812f4e77509504e969d8f27545cbb9f312f6b7d324932b9eb96cf6bad5"
+      },
+      "ff5631a87fa49c85e1caae461718e8fe7bf119ab12d5fcbf38bca96c0ca8b103": {
+        "posts_skipped": 5,
+        "posts_stamped": true,
+        "status": "done",
+        "tx_hash": "ab445cea3f4af7403991b6775df95d9ca9fbf0ab60edd9b16673f7caf6e9b97c"
+      }
+    },
+    "token": {
+      "cd2812df65fc7a89730d8b53c7754eed0edc01cceead4968fe92f003bb5d10fa": {
+        "status": "done",
+        "tx_hash": "aaaf966a06377009deb2da611faa1a2ac3c3d88e06b698f28a13b8a796b0bbc0"
+      }
+    }
+  },
+  "close_migration": {
+    "glas": false,
+    "nft": false,
+    "token": false
+  },
+  "glas_setup": {
+    "pool_minted_total_wei": 0,
+    "price_set": true
+  },
+  "legacy_source_set": {
+    "glas": true,
+    "nft": true,
+    "token": true
+  },
+  "version": 1
+}

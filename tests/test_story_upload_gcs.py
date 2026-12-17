@@ -1,4 +1,7 @@
+from types import SimpleNamespace
+
 import server
+from fakes_common import FakeFirestoreDb, fake_transactional
 from server import app
 
 
@@ -16,12 +19,23 @@ class FakeBlob:
         self.deleted = True
 
 
+def _install_rate_limit_fakes(monkeypatch):
+    """/story-upload's mint-action rate limit is enforced via a
+    `@fb_firestore.transactional`-wrapped counter -- swap in fakes so it
+    never touches the real Firestore client `import server` creates."""
+    monkeypatch.setattr(server, "firestore_db", FakeFirestoreDb())
+    monkeypatch.setattr(
+        server, "fb_firestore", SimpleNamespace(transactional=fake_transactional)
+    )
+
+
 def test_story_gcs_video_downloads_and_mints(monkeypatch):
     blob = FakeBlob()
     monkeypatch.setattr(
         server, "gcs_bucket", type("B", (), {"blob": lambda s, p: blob})()
     )
     monkeypatch.setattr(server, "verify_firebase_token", lambda req: "u1")
+    _install_rate_limit_fakes(monkeypatch)
     monkeypatch.setattr(
         server, "analyze_video", lambda b: {"flagged": False, "reason": ""}
     )
@@ -56,6 +70,7 @@ def test_story_gcs_video_flagged_still_mints_and_keeps_blob(monkeypatch):
         server, "gcs_bucket", type("B", (), {"blob": lambda s, p: blob})()
     )
     monkeypatch.setattr(server, "verify_firebase_token", lambda req: "u1")
+    _install_rate_limit_fakes(monkeypatch)
     monkeypatch.setattr(
         server,
         "analyze_video",
@@ -104,6 +119,7 @@ def test_story_gcs_missing_blob_returns_400(monkeypatch):
         server, "gcs_bucket", type("B", (), {"blob": lambda s, p: blob})()
     )
     monkeypatch.setattr(server, "verify_firebase_token", lambda req: "u1")
+    _install_rate_limit_fakes(monkeypatch)
     r = app.test_client().post(
         "/story-upload",
         json={"storyId": "s4", "userId": "u1", "mediaType": "video", "source": "gcs"},
